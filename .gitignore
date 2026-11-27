@@ -3,6 +3,10 @@ data/
 data_final/
 outputs/
 
+# local reference files
+FOI Methodology.docx
+fonts/
+
 # Python
 .venv/
 __pycache__/
