@@ -4161,7 +4161,7 @@ def _draw_code_bars(ax, counts, shades, ascending, rank_style, ink):
     ax.set_axisbelow(True)
 
 
-def _plot_source_donut(ax, parts, heading):
+def _plot_source_donut(ax, parts, heading, centre=None):
     """Donut whose slices are the sources of one question. parts are (label, count, colour, text colour)."""
     ink = "#222222"
     total = sum(count for _, count, _, _ in parts)
@@ -4193,6 +4193,8 @@ def _plot_source_donut(ax, parts, heading):
         ha = "right" if x < -0.15 else "left" if x > 0.15 else "center"
         caption = label if inside else f"{share:.1f}%\n{label}"
         ax.text(x, y, f"{caption}\n{count} LAs", ha=ha, va="center", fontsize=13, color=ink, clip_on=False)
+    if centre is not None:
+        ax.text(0, 0, centre, ha="center", va="center", fontsize=15, fontweight="bold", color=ink)
     ax.set_title(heading, color=ink, fontsize=16, fontweight="bold", pad=14)
     ax.set_xlim(-2.35, 2.35)
     ax.set_ylim(-1.85, 1.75)
@@ -4268,7 +4270,9 @@ def plotting_FOI_donut(data, canva=None, indicator=None, title=None, save_path=N
     V4_prev, V5_prev and V6_prev. canva "in_scope" draws V19, V20, and V21.
     canva "Q1" draws V00Q1G_prev and V00Q1G1_prev on one donut, and beside
     it the source of the figure for the authorities with no Q1 breakdown.
-    canva "Q2" does the same for Q2. canva "granularity_both" draws the
+    Those two holes show total gross expenditure for that question, and
+    that total for the authorities with no breakdown. canva "Q2" does
+    the same for Q2. canva "granularity_both" draws the
     Q1 and Q2 breakdown donuts side by side. canva None draws the chosen
     prevalence (V1-V8) or expenditure percentage (V19-V24).
     """
@@ -4335,11 +4339,26 @@ def plotting_FOI_donut(data, canva=None, indicator=None, title=None, save_path=N
                 ("Has no granularity", granularity_count(column, 0), light, "#222222"),
             )
 
+        def gross_centres(question, column):
+            spend = _foi_la_expenditure(data, (question,), {"in", "out"})
+            plain = data.loc[data[column].astype(str).str.strip().eq("0"), "LA"].unique()
+            return (
+                _money_millions(float(spend.sum())),
+                _money_millions(float(spend.reindex(plain).fillna(0).sum())),
+            )
+
         panels = []
+        q1_centre = q1_plain_centre = None
+        q2_centre = q2_plain_centre = None
+        if canva == "Q1":
+            q1_centre, q1_plain_centre = gross_centres("Q1", "Q1_granularity")
+        if canva == "Q2":
+            q2_centre, q2_plain_centre = gross_centres("Q2", "Q2_granularity")
         if canva in {"Q1", "granularity_both"}:
             panels.append((
                 granularity_parts("Q1_granularity", "#d93649", "#f6b8c0"),
                 "Universal Services for CYP",
+                q1_centre,
             ))
         if canva == "Q1":
             sources = data.loc[
@@ -4357,11 +4376,13 @@ def plotting_FOI_donut(data, canva=None, indicator=None, title=None, save_path=N
                     ("DfE outturn collection", source_count("DfE_outturn_figure"), "#f6b8c0", "#222222"),
                 ),
                 "Universal Services for CYP (No Granularity)",
+                q1_plain_centre,
             ))
         if canva in {"Q2", "granularity_both"}:
             panels.append((
                 granularity_parts("Q2_granularity", "#2F6F9F", "#B7D6EA"),
                 "HAF Programme",
+                q2_centre,
             ))
         if canva == "Q2":
             sources = data.loc[
@@ -4380,13 +4401,15 @@ def plotting_FOI_donut(data, canva=None, indicator=None, title=None, save_path=N
                     ("DfE HAF grant", source_count("DfE_grant_value"), "#1F4E79", "#ffffff"),
                 ),
                 "HAF Programme (No Granularity)",
+                q2_plain_centre,
             ))
         fig, axes = plt.subplots(1, len(panels), figsize=(7.4 * len(panels), 6.6))
         fig.patch.set_facecolor("#ffffff")
         if len(panels) == 1:
             axes = [axes]
-        for ax, (parts, heading) in zip(axes, panels):
-            _plot_source_donut(ax, parts, heading)
+        for ax, panel in zip(axes, panels):
+            parts, heading = panel[:2]
+            _plot_source_donut(ax, parts, heading, panel[2] if len(panel) > 2 else None)
         default_title = {
             "Q1": "Local authorities with a breakdown (Universal Services for CYP)",
             "Q2": "Local authorities with a breakdown (HAF Programme)",
