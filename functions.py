@@ -1,7 +1,7 @@
 ##### IMPORTS
 
 import colorsys
-from math import ceil, floor, hypot, log10
+from math import ceil, hypot
 from pathlib import Path
 from statistics import NormalDist
 import re
@@ -12,8 +12,10 @@ import pandas as pd
 import seaborn as sns
 from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap, to_hex, to_rgb
 from matplotlib.font_manager import FontProperties
+from matplotlib.text import Text
+from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-from matplotlib.ticker import FuncFormatter
+from matplotlib.ticker import FuncFormatter, MaxNLocator
 from scipy.stats import shapiro, spearmanr
 
 
@@ -370,8 +372,8 @@ def _plot_foi_question_stack(
     data, indicator, top_n, ascending, currency_unit, ax, title, save_path,
     transparent="F", brand_font="ON",
 ):
-    """Stacked horizontal bars of Q1 and Q2 for V14 or V17."""
-    scopes, scope_name = ({"in"}, "in scope") if indicator == "V14" else ({"out"}, "out of scope")
+    """Stacked horizontal bars of Q1 and Q2 for V15 or V18."""
+    scopes, scope_name = ({"in"}, "in scope") if indicator == "V15" else ({"out"}, "out of scope")
     frame = _foi_question_split(data, scopes)
     if frame.empty:
         raise ValueError(f"No local-authority totals found for {indicator}.")
@@ -479,6 +481,234 @@ def _plot_foi_question_stack(
     return ax
 
 
+def _plot_foi_gross_bars(
+    data, indicator, top_n, ascending, currency_unit, ax, title, save_path,
+    transparent="F", brand_font="ON", rank_on=True, special_style=False, bars_styled=None,
+    values=None, value_label=None,
+):
+    """Horizontal bars of one gross total per local authority.
+
+    Used for V10, V11, V13, V14, V16 and V17. Q1 totals are red and Q2 totals
+    are blue. On the FOI extract, special_style is "neutral" (every bar the
+    darker shade), "top_3" (the current top-three shading; True means the
+    same), or "granularity_mapping" (darker where that question's granularity
+    is 1, lighter where it is 0). A legend then maps those shades to
+    "Has granularity" and "Has no granularity". Q1 reads Q1_granularity. Q2 reads
+    Q2_granularity. The amount is written at the end of each bar.
+    V14 with special_style "neutral" also shows the 15 authorities with the
+    most pupils eligible for free school meals in 2025/26.
+    Authorities in both lists are the darker blue. The other bars are lighter.
+    The Q1 per-child chart with granularity_mapping lists the plotted
+    authorities and their population aged 5-19.
+    """
+    if values is None:
+        values, label = _foi_gross_by_la(data, indicator)
+    else:
+        label = value_label or indicator
+    ordered = values.sort_values(ascending=ascending)
+    if rank_on:
+        if top_n is None or top_n <= 0:
+            raise ValueError("top_n must be greater than 0.")
+        ordered = ordered.head(top_n)
+    ordered = ordered.iloc[::-1]
+    max_total = float(ordered.max())
+    use_pounds = currency_unit == "pounds"
+    if currency_unit is None:
+        use_thousands = _use_currency_thousands(max_total)
+    elif currency_unit == "thousands":
+        use_thousands = True
+    elif currency_unit in {"millions", "pounds"}:
+        use_thousands = False
+    else:
+        raise ValueError("currency_unit must be 'thousands', 'millions' or 'pounds'.")
+
+    def money(amount):
+        if use_pounds:
+            return f"£{amount:,.0f}"
+        if use_thousands:
+            return f"£{amount / 1_000:,.0f}k"
+        shown = amount / 1_000_000
+        return f"£{shown:,.1f}M" if shown < 10 else f"£{shown:,.0f}M"
+
+    if brand_font not in {"ON", "OFF"}:
+        raise ValueError("brand_font must be ON or OFF.")
+    plt.rcParams["font.family"] = (
+        ["Roboto Slab", "serif"] if brand_font == "ON" else ["Arial", "sans-serif"]
+    )
+    q1 = indicator in {"V10", "V13", "V16"}
+    dark = "#FF4D5E" if q1 else _darker_shade("#B7D6EA")
+    light = _lighter_shade("#FF4D5E") if q1 else "#B7D6EA"
+    style = "top_3" if special_style is True else special_style
+    flags = None
+    fsm_top = None
+    if indicator == "V14" and style == "neutral":
+        fsm_top = pd.read_csv(
+            "data_final/FSM_children_Q2/free_school_meals_pupils_202526_local_authorities.csv"
+        )
+        fsm_top = fsm_top.loc[
+            fsm_top["year"].eq(202526) & fsm_top["breakdown_type"].eq("total")
+        ].nlargest(15, "value")
+        fsm_names = set(fsm_top["geography_name"])
+        colours = [dark if name in fsm_names else light for name in ordered.index]
+    elif style == "neutral":
+        colours = dark
+    elif style == "top_3":
+        if bars_styled is None:
+            bars_styled = [1, 2, 3]
+        elif isinstance(bars_styled, int):
+            bars_styled = list(range(1, bars_styled + 1))
+        invalid = [bar for bar in bars_styled if bar not in {1, 2, 3}]
+        if invalid:
+            raise ValueError("bars_styled can only include 1, 2, and/or 3.")
+        highlighted = {len(ordered) - bar for bar in bars_styled if bar <= len(ordered)}
+        colours = [dark if row in highlighted else light for row in range(len(ordered))]
+    elif style == "granularity_mapping":
+        column = "Q1_granularity" if q1 else "Q2_granularity"
+        if column not in data.columns:
+            raise ValueError(
+                "special_style='granularity_mapping' needs "
+                f"{column} on the FOI extract."
+            )
+        filled = data.loc[
+            data[column].astype(str).str.strip().ne(""), ["LA", column]
+        ].copy()
+        filled[column] = pd.to_numeric(filled[column], errors="coerce")
+        if filled.empty or filled[column].isna().any() or not filled[column].isin([0, 1]).all():
+            raise ValueError(f"{column} must be 0 or 1.")
+        if (filled.groupby("LA")[column].nunique() > 1).any():
+            raise ValueError(f"{column} has more than one value for an authority.")
+        flags = filled.groupby("LA")[column].first().astype(int)
+        missing = [name for name in ordered.index if name not in flags.index]
+        if missing:
+            raise ValueError(
+                f"{column} is missing for: {', '.join(sorted(missing))}"
+            )
+        colours = [dark if flags.loc[name] == 1 else light for name in ordered.index]
+    elif style in {False, None}:
+        colours = dark if q1 else light
+    else:
+        raise ValueError(
+            "special_style must be False, True, 'neutral', 'top_3' "
+            "or 'granularity_mapping'."
+        )
+    ink = "#222222"
+    show_fsm = indicator == "V14" and style == "neutral" and ax is None
+    show_pop = use_pounds and style == "granularity_mapping" and ax is None
+    side = None
+    if show_fsm or show_pop:
+        fig, (ax, side) = plt.subplots(
+            1, 2,
+            figsize=((16.8 if show_fsm else 15.2), max(4.8, len(ordered) * 0.55)),
+            gridspec_kw={
+                "width_ratios": [2.3, 1] if show_fsm else [3.1, 1],
+                "wspace": 0.12,
+            },
+        )
+        side.set_axis_off()
+    elif ax is None:
+        _, ax = plt.subplots(figsize=(13.5, max(4.8, len(ordered) * 0.55)))
+    ax.figure.patch.set_facecolor("#ffffff")
+    ax.set_facecolor("#ffffff")
+    positions = np.arange(len(ordered))
+    amounts = ordered.to_numpy()
+    ax.barh(positions, amounts, color=colours, height=0.68)
+    ax.set_yticks(positions)
+    ax.set_yticklabels([_format_region_axis_label(name) for name in ordered.index])
+    ax.set_xlim(0, max_total * 1.22)
+    for position, amount in enumerate(amounts):
+        ax.text(
+            amount + max_total * 0.015, position, money(amount),
+            ha="left", va="center", color=ink, fontsize=9, clip_on=False,
+        )
+    if flags is not None:
+        ax.legend(
+            handles=[
+                Patch(facecolor=dark, label="Has granularity"),
+                Patch(facecolor=light, label="Has no granularity"),
+            ],
+            frameon=False,
+            loc="lower right",
+        )
+    shown = f"Top {len(ordered)} local authorities" if rank_on else "Local authorities"
+    ax.set_title(title or f"{shown}: {label}", color=ink, fontsize=14, fontweight="bold", pad=14)
+    ax.set_xlabel(
+        "Expenditure per child (£)" if use_pounds else (
+            f"Expenditure (£) in {'thousands' if use_thousands else 'millions'}"
+        ),
+        color=ink, fontsize=11,
+    )
+    ax.set_ylabel("")
+    ax.xaxis.set_major_formatter(
+        FuncFormatter(
+            lambda value, _: money(value) if not use_thousands else f"£{value / 1_000:,.0f}"
+        )
+    )
+    ax.tick_params(axis="both", colors=ink, labelsize=10)
+    ax.grid(False)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#000000")
+    ax.spines["bottom"].set_color("#000000")
+    ax.set_axisbelow(True)
+    if show_fsm:
+        cells = [
+            [row.geography_name, f"{int(row.value):,}"]
+            for row in fsm_top.itertuples()
+        ]
+        table = side.table(
+            cellText=cells,
+            colLabels=["Local authority", "Eligible pupils (FSM, 2025/26)"],
+            loc="center",
+            cellLoc="left",
+        )
+        table.auto_set_font_size(False)
+        table.set_fontsize(8)
+        table.scale(1, 1.25)
+        on_chart = set(ordered.index)
+        for (row, _col), cell in table.get_celld().items():
+            cell.set_edgecolor("#dddddd")
+            cell.set_linewidth(0.4)
+            if row == 0 or cells[row - 1][0] not in on_chart:
+                cell.set_facecolor("#ffffff")
+                cell.set_text_props(color=ink)
+            else:
+                cell.set_facecolor(dark)
+                cell.set_text_props(color="#ffffff")
+        side.set_facecolor("#ffffff")
+    if show_pop:
+        population = _population_aged_5_19()
+        cells = []
+        missing = []
+        for name in ordered.index[::-1]:
+            count = population.get(_normalise_area_name(name).replace(".", ""))
+            if pd.isna(count):
+                missing.append(name)
+            else:
+                cells.append([name, f"{int(count):,}"])
+        if missing:
+            raise ValueError(
+                "Population aged 5-19 is missing for: " + ", ".join(missing)
+            )
+        table = side.table(
+            cellText=cells,
+            colLabels=["Local authority", "Pop. 5-19"],
+            bbox=[0.02, 0.04, 0.96, 0.90],
+            cellLoc="left",
+            colWidths=[0.68, 0.32],
+        )
+        table.auto_set_font_size(False)
+        table.set_fontsize(8)
+        for (_row, _col), cell in table.get_celld().items():
+            cell.set_edgecolor("#dddddd")
+            cell.set_linewidth(0.4)
+            cell.set_facecolor("#ffffff")
+            cell.PAD = 0.04
+            cell.set_text_props(color=ink, fontweight="bold" if _row == 0 else "normal")
+        side.set_facecolor("#ffffff")
+    _save_figure_to_outputs(ax.figure, save_path, transparent)
+    return ax
+
+
 def _lighter_shade(color):
     """One step lighter than color, same hue, mixed toward white."""
     red, green, blue = to_rgb(color)
@@ -505,7 +735,7 @@ def _brand_color(layout_branding):
 
 def plot_indicator_horizontal_bar_chart(
     data,
-    indicator,
+    indicator=None,
     rank_on=True,
     top_n=None,
     ascending=False,
@@ -525,15 +755,17 @@ def plot_indicator_horizontal_bar_chart(
     transparent="F",
     brand_font="ON",
     layout_branding="default",
+    mode=None,
 ):
-    """Stacked horizontal bars for V14 or V17.
+    """Horizontal bars for one FOI gross total, or a Q1 and Q2 stack.
 
     data is the long FOI extract. Each bar is one local authority.
-    V14 is expenditure in scope. V17 is expenditure out of scope.
-    The bar is split into Q1 and Q2. A segment wide enough to read is
-    labelled with its amount and its share of that authority's total.
-    The figure at the end of the bar is the authority total. A Q1 or Q2
-    label that does not fit inside its segment is written there too.
+    V10, V11, V13, V14, V16 and V17 are a single total. V15 is in-scope
+    expenditure split into Q1 and Q2. V18 is the out-of-scope split.
+    A segment wide enough to read is labelled with its amount and its share
+    of that authority's total. The figure at the end of the bar is the
+    authority total. A Q1 or Q2 label that does not fit inside its segment
+    is written there too.
 
     rank_on=True with top_n keeps that many authorities. ascending=False
     puts the highest total at the top. currency_unit is "thousands" or
@@ -542,8 +774,21 @@ def plot_indicator_horizontal_bar_chart(
     transparent="T" saves that PNG with no background.
     brand_font ON uses Roboto Slab. OFF uses Arial. On the GrantNav
     chart, layout_branding "default" keeps the current reds. Any other
-    colour code is used for the bars. With special_style, the highlighted
-    bars use that colour and the rest use one lighter shade of it.
+    colour code is used for the bars. On the GrantNav chart,
+    special_style=True draws bars 1, 2 and 3 in the darker shade.
+    bars_styled chooses which of those three. On the FOI extract and on
+    mode="q1_idaci", special_style is "neutral" (every bar the darker shade,
+    top_n unchanged), "top_3" (same as True), or "granularity_mapping".
+    That last one uses Q1_granularity for Q1 charts and Q2_granularity for
+    V11, V14 and V17: 1 is the darker shade, 0 is the lighter shade. A legend
+    maps the shades to "Has granularity" and "Has no granularity". Q1 stays
+    red and Q2 stays blue.
+
+    mode="q1_idaci" plots in_scope_exp_per_child from Q1_idaci.xlsx. Each bar
+    is one local authority and the amount is pounds per child. Rank, top_n
+    and special_style work as on the FOI extract. granularity_mapping reads
+    Q1_granularity from the FOI extract, because this file is the Q1
+    per-child figure, and lists those authorities with their population aged 5-19.
     """
     indicator_scales = {
         "Total amount awarded": "currency_millions",
@@ -560,13 +805,48 @@ def plot_indicator_horizontal_bar_chart(
         "Average number of enrichment hours per learner": "number_decimal",
     }
 
-    if indicator in {"V14", "V17"}:
+    if mode == "q1_idaci":
+        missing = {"LA", "in_scope_exp_per_child"} - set(data.columns)
+        if missing:
+            raise ValueError(
+                "mode='q1_idaci' needs columns: "
+                f"{', '.join(sorted(missing))}"
+            )
+        per_child = data.set_index("LA")["in_scope_exp_per_child"].astype(float)
+        if special_style == "granularity_mapping":
+            foi = pd.read_excel(
+                "data_final/FOI_extraction_all.xlsx",
+                sheet_name="budget_headlines",
+                keep_default_na=False,
+                usecols=["LA", "Q1_granularity"],
+            )
+            filled = foi.loc[foi["Q1_granularity"].astype(str).str.strip().ne("")]
+            flags = filled.groupby("LA")["Q1_granularity"].first()
+            data = data.copy()
+            data["Q1_granularity"] = data["LA"].map(flags)
+        return _plot_foi_gross_bars(
+            data, "V13", top_n, ascending, "pounds", ax, title, save_path,
+            transparent, brand_font, rank_on, special_style, bars_styled,
+            values=per_child,
+            value_label="In-scope expenditure per child",
+        )
+    if mode is not None:
+        raise ValueError("mode must be None or 'q1_idaci'.")
+    if indicator is None:
+        raise ValueError("Pass indicator.")
+
+    if indicator in {"V15", "V18"}:
         return _plot_foi_question_stack(
             data, indicator, top_n, ascending, currency_unit, ax, title, save_path,
             transparent, brand_font,
         )
+    if indicator in {"V10", "V11", "V13", "V14", "V16", "V17"}:
+        return _plot_foi_gross_bars(
+            data, indicator, top_n, ascending, currency_unit, ax, title, save_path,
+            transparent, brand_font, rank_on, special_style, bars_styled,
+        )
     if indicator in _FOI_GROSS_INDICATORS:
-        raise ValueError("This chart plots V14 or V17.")
+        raise ValueError("This chart plots V10, V11, V13, V14, V15, V16, V17 or V18.")
 
     required_cols = {region_col, indicator_col, value_col}
     if source is not None:
@@ -829,9 +1109,11 @@ def plot_indicator_value_distribution(
 ):
     """Histogram of one indicator.
 
-    The FOI extract (columns LA, question, unit) plots V9-V17: one
-    gross-expenditure total per local authority. Authorities with no figure
-    are left out. all_data_final.csv keeps regional_breakdown, region_name,
+    The FOI extract (columns LA, question, unit) plots V10-V18: one
+    gross-expenditure total per local authority. Each bar counts the local
+    authorities in that bin. Authorities with no figure are left out. The
+    printed note counts whole nil returns included in that total.
+    all_data_final.csv keeps regional_breakdown, region_name,
     and source. Descriptive statistics are printed, not drawn.
     currency_unit is "thousands" or "millions" for currency totals. Leave it
     unset and a largest value under £10 million is drawn in thousands.
@@ -853,8 +1135,19 @@ def plot_indicator_value_distribution(
         "Average number of enrichment hours per learner": "number_decimal",
     }
     foi_extract = {"LA", "question", "unit"}.issubset(data.columns)
+    nil_returns = None
+    q2_chart = False
     if foi_extract:
         values, label = _foi_gross_by_la(data, indicator)
+        questions, scopes, _ = _FOI_GROSS_INDICATORS[indicator]
+        nil_rows = data[
+            data["code"].astype(str).str.strip().eq("ZERO EXPENDITURE (WHOLE NIL RETURN)")
+            & data["question"].isin(questions)
+            & data["scope"].astype(str).str.strip().str.lower().isin(scopes)
+            & data["LA"].isin(values.index)
+        ]
+        nil_returns = int(nil_rows["LA"].nunique())
+        q2_chart = questions == ("Q2",)
         indicator = f"{indicator}. {label}"
         scale_type = "currency_millions"
     else:
@@ -1072,6 +1365,8 @@ def plot_indicator_value_distribution(
 
     print(f"Descriptive statistics for: {indicator}")
     print(f"Unit: {unit_label}")
+    if nil_returns is not None:
+        print(f"Whole nil returns: {nil_returns} local authorities.")
     print(descriptive_stats.to_string(float_format=lambda x: f"{x:,.2f}"))
     print(
         f"Skewness verdict: {skew_verdict} "
@@ -1091,8 +1386,7 @@ def plot_indicator_value_distribution(
 
     plt.rcParams["font.family"] = ["Roboto Slab", "serif"]
 
-    bar_color = "#d93649"
-    line_color = "#000000"
+    bar_color = "#2F6F9F" if q2_chart else "#d93649"
     background_color = "#ffffff"
     text_color = "#222222"
     axis_color = "#000000"
@@ -1108,18 +1402,10 @@ def plot_indicator_value_distribution(
         x=values_to_plot,
         bins=bins,
         kde=False,
-        stat="density",
+        stat="count",
         color=bar_color,
         alpha=0.7,
         edgecolor=background_color,
-        ax=ax,
-    )
-    sns.kdeplot(
-        x=values_to_plot,
-        color=line_color,
-        clip=(values_to_plot.min(), values_to_plot.max()),
-        cut=0,
-        linewidth=2.5,
         ax=ax,
     )
 
@@ -1138,31 +1424,12 @@ def plot_indicator_value_distribution(
     if x_formatter is not None:
         ax.xaxis.set_major_formatter(x_formatter)
 
-    # Keep true density on the axes, but show plain tick labels by scaling.
-    # Tiny densities (common with large x-values) otherwise trigger Matplotlib's
-    # floating scientific-notation offset above the chart.
-    y_max = ax.get_ylim()[1]
-    if y_max > 0 and y_max < 0.01:
-        density_scale = 10 ** (-floor(log10(y_max)))
-        ax.set_ylabel(
-            f"Density (×{density_scale:,.0f})",
-            color=text_color,
-            fontsize=11,
-        )
-        ax.yaxis.set_major_formatter(
-            FuncFormatter(
-                lambda y, _, scale=density_scale: (
-                    "0" if abs(y) < 1e-18 else f"{y * scale:g}"
-                )
-            )
-        )
-    else:
-        ax.set_ylabel("Density", color=text_color, fontsize=11)
-        ax.yaxis.set_major_formatter(
-            FuncFormatter(
-                lambda y, _: "0" if abs(y) < 1e-18 else f"{y:g}"
-            )
-        )
+    ax.set_ylabel(
+        "Local authorities" if foi_extract else "Frequency",
+        color=text_color,
+        fontsize=11,
+    )
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
 
     ax.yaxis.get_offset_text().set_visible(False)
     ax.xaxis.get_offset_text().set_visible(False)
@@ -1273,7 +1540,7 @@ def _annotate_scatter_labels(
                 },
             )
             ax.figure.canvas.draw()
-            box = annotation.get_window_extent(renderer=renderer).padded(4)
+            box = Text.get_window_extent(annotation, renderer=renderer).padded(4)
             if not any(box.overlaps(other) for other in placed_boxes):
                 placed_boxes.append(box)
                 break
@@ -1295,8 +1562,8 @@ def _annotate_scatter_labels(
 
 def plot_indicator_scatter(
     data,
-    x_indicator,
-    y_indicator,
+    x_indicator=None,
+    y_indicator=None,
     region_col="region_name",
     indicator_col="indicator",
     value_col="value",
@@ -1309,12 +1576,14 @@ def plot_indicator_scatter(
     label_high_outliers=False,
     high_outlier_x=1_750_000,
     high_outlier_y=0.5,
+    outliers=False,
     x_label=None,
     y_label=None,
     ax=None,
     title=None,
     save_path=None,
     alpha=0.05,
+    mode=None,
 ):
     """Plot a scatterplot for two indicators from long-format data.
 
@@ -1323,6 +1592,11 @@ def plot_indicator_scatter(
     appears in more than one source. Pass regional_breakdown and/or
     region_name to restrict geography (same names as the dataset columns).
     Pass save_path to save the chart as a PNG in the outputs folder.
+
+    mode="q1_idaci" plots data_final/Q1_idaci.xlsx. Each point is one local
+    authority. x_indicator and y_indicator then default to
+    in_scope_exp_per_child and IDACI - Average score. region_name filters
+    the Region column. Labelling and the Spearman result work as below.
 
     Axis labels default to readable names for known indicators. Pass x_label
     and/or y_label to override them for a specific chart.
@@ -1336,6 +1610,10 @@ def plot_indicator_scatter(
     - label_high_outliers=True: label regions with x above high_outlier_x and
       y above high_outlier_y (defaults: £1,750,000 and 0.5, for awards vs IDACI).
       Labels use leader lines and are staggered to avoid overlaps.
+    - outliers=True: label points outside the 1.5 IQR fences on either axis.
+      Those points are a darker red and the others are a lighter red.
+      On mode q1_idaci, a legend marks the darker points, and a table in the
+      blank space lists them with Q1 granularity and the population aged 5-19.
 
     When y_indicator is cyp_avg_score, a dotted reference line is drawn at y=0
     (national average) with an explanatory note about negative scores.
@@ -1366,6 +1644,8 @@ def plot_indicator_scatter(
         "cyp_avg_score": "number_decimal",
         "Effective number of grants (ENG)": "number_decimal",
         "Number of grants": "number",
+        "in_scope_exp_per_child": "currency",
+        "IDACI - Average score": "number_decimal",
     }
     indicator_axis_labels = {
         "hours_per_young_person_5_18": (
@@ -1382,6 +1662,10 @@ def plot_indicator_scatter(
             "CYP average score (children's educational deprivation)"
         ),
         "Effective number of grants (ENG)": "Effective number of grants (ENG)",
+        "in_scope_exp_per_child": (
+            "In-scope enrichment expenditure per child (aged 5-19)"
+        ),
+        "IDACI - Average score": "IDACI average score",
     }
 
     def _resolve_axis_label(indicator, scale, override=None, thousands=False):
@@ -1397,6 +1681,49 @@ def plot_indicator_scatter(
         if scale == "currency" and "£" not in label:
             return f"{label} (£)"
         return label
+
+    point_label = "Regions"
+    if mode == "q1_idaci":
+        q1_cols = ["in_scope_exp_per_child", "IDACI - Average score"]
+        missing = {"LA", *q1_cols} - set(data.columns)
+        if missing:
+            raise ValueError(
+                "mode='q1_idaci' needs columns: "
+                f"{', '.join(sorted(missing))}"
+            )
+        if regional_breakdown is not None:
+            raise ValueError(
+                "mode='q1_idaci' has no regional_breakdown. Filter with region_name."
+            )
+        if region_name is not None:
+            data = _apply_column_value_filter(data, "Region", region_name)
+            region_name = None
+        if x_indicator is None:
+            x_indicator = q1_cols[0]
+        if y_indicator is None:
+            y_indicator = q1_cols[1]
+        unknown = [
+            name for name in (x_indicator, y_indicator) if name not in q1_cols
+        ]
+        if unknown:
+            raise ValueError(
+                "mode='q1_idaci' plots "
+                f"{' and '.join(q1_cols)}. "
+                f"Not in the dataset: {', '.join(unknown)}"
+            )
+        data = data.melt(
+            id_vars=["LA"],
+            value_vars=q1_cols,
+            var_name=indicator_col,
+            value_name=value_col,
+        )
+        region_col = "LA"
+        point_label = "Local authorities"
+    elif mode is not None:
+        raise ValueError("mode must be None or 'q1_idaci'.")
+    elif x_indicator is None or y_indicator is None:
+        raise ValueError("Pass x_indicator and y_indicator.")
+
     indicators = [x_indicator, y_indicator]
 
     required_cols = {region_col, indicator_col, value_col}
@@ -1520,7 +1847,7 @@ def plot_indicator_scatter(
         )
 
     print(f"Scatterplot: {x_indicator} vs {y_indicator}")
-    print(f"Regions included (complete cases): {len(plot_data)}")
+    print(f"{point_label} included (complete cases): {len(plot_data)}")
     print(
         f"Spearman ρ = {spearman_rho:.3f}, "
         f"{_format_p_value(spearman_pvalue)} → {correlation_verdict}"
@@ -1537,24 +1864,39 @@ def plot_indicator_scatter(
     )
 
     if ax is None:
-        _, ax = plt.subplots(figsize=(8, 6))
+        _, ax = plt.subplots(figsize=(11, 7) if outliers else (8, 6))
 
     ax.figure.patch.set_facecolor(background_color)
     ax.set_facecolor(background_color)
 
+    x_series = pd.Series(x_values.values, index=plot_data.index)
+    y_series = pd.Series(y_values.values, index=plot_data.index)
+    outlier_names = set()
+    if outliers:
+        def _iqr_hits(series):
+            q1, q3 = series.quantile(0.25), series.quantile(0.75)
+            span = q3 - q1
+            return series.index[(series < q1 - 1.5 * span) | (series > q3 + 1.5 * span)]
+
+        outlier_names.update(_iqr_hits(x_series))
+        outlier_names.update(_iqr_hits(y_series))
+
+    outlier_color = _darker_shade(point_color)
+    other_color = _lighter_shade(point_color) if outliers else point_color
+    point_colours = [
+        outlier_color if name in outlier_names else other_color
+        for name in x_values.index
+    ]
     ax.scatter(
         x_values,
         y_values,
-        color=point_color,
+        c=point_colours,
         alpha=0.85,
         edgecolor=background_color,
         linewidth=0.8,
         s=55,
         zorder=3,
     )
-
-    x_series = pd.Series(x_values.values, index=plot_data.index)
-    y_series = pd.Series(y_values.values, index=plot_data.index)
 
     regions_to_label = set()
     if label_regions is True:
@@ -1565,7 +1907,7 @@ def plot_indicator_scatter(
         missing_regions = set(label_regions) - set(plot_data.index)
         if missing_regions:
             raise ValueError(
-                "These region names were not found in the plot data: "
+                f"These {point_label.lower()} were not found in the plot data: "
                 f"{', '.join(sorted(missing_regions))}"
             )
         regions_to_label.update(label_regions)
@@ -1586,6 +1928,9 @@ def plot_indicator_scatter(
         ]
         regions_to_label.update(high_hits)
 
+    if outliers:
+        regions_to_label.update(outlier_names)
+
     if x_values.min() >= 0:
         ax.set_xlim(left=0)
     if y_values.min() >= 0:
@@ -1595,6 +1940,7 @@ def plot_indicator_scatter(
         chart_title,
         color=text_color,
         fontsize=14,
+        fontweight="bold",
         pad=14,
     )
 
@@ -1665,7 +2011,7 @@ def plot_indicator_scatter(
     if regions_to_label:
         if len(regions_to_label) < len(plot_data):
             print(
-                "Regions labelled: "
+                f"{point_label} labelled: "
                 f"{', '.join(sorted(regions_to_label, key=str))}"
             )
         _annotate_scatter_labels(
@@ -1681,6 +2027,66 @@ def plot_indicator_scatter(
             y_scale,
             x_currency_thousands,
             y_currency_thousands,
+        )
+
+    if outliers and mode == "q1_idaci" and outlier_names:
+        foi = pd.read_excel(
+            "data_final/FOI_extraction_all.xlsx",
+            sheet_name="budget_headlines",
+            keep_default_na=False,
+            usecols=["LA", "Q1_granularity"],
+        )
+        filled = foi.loc[
+            foi["Q1_granularity"].astype(str).str.strip().ne(""),
+            ["LA", "Q1_granularity"],
+        ].copy()
+        filled["Q1_granularity"] = pd.to_numeric(filled["Q1_granularity"], errors="coerce")
+        if (filled.groupby("LA")["Q1_granularity"].nunique() > 1).any():
+            raise ValueError("Q1_granularity has more than one value for an authority.")
+        flags = filled.groupby("LA")["Q1_granularity"].first()
+
+        population = _population_aged_5_19()
+
+        ranked = plot_data.loc[list(outlier_names)].sort_values(y_indicator, ascending=False)
+        cells = []
+        for name in ranked.index:
+            flag = flags.get(name)
+            count = population.get(_normalise_area_name(name).replace(".", ""))
+            if pd.isna(flag) or int(flag) not in {0, 1}:
+                raise ValueError(f"Q1_granularity is missing for {name}.")
+            if pd.isna(count):
+                raise ValueError(f"Population aged 5-19 is missing for {name}.")
+            cells.append([name, "YES" if int(flag) == 1 else "NO", f"{int(count):,}"])
+        table = ax.table(
+            cellText=cells,
+            colLabels=["Outliers", "Granularity", "Pop. 5-19"],
+            bbox=[0.58, 0.52, 0.40, 0.34],
+            cellLoc="left",
+            colWidths=[0.52, 0.22, 0.26],
+        )
+        table.auto_set_font_size(False)
+        table.set_fontsize(7)
+        table.set_zorder(5)
+        for (row, _col), cell in table.get_celld().items():
+            cell.set_edgecolor("#dddddd")
+            cell.set_linewidth(0.3)
+            cell.set_facecolor(background_color)
+            cell.PAD = 0.04
+            cell.set_text_props(color=text_color, fontweight="bold" if row == 0 else "normal")
+        ax.legend(
+            handles=[
+                Line2D(
+                    [0], [0], marker="o", linestyle="none",
+                    markerfacecolor=outlier_color, markeredgecolor=outlier_color,
+                    markersize=6, label="Outliers",
+                )
+            ],
+            frameon=False,
+            fontsize=8,
+            loc="lower left",
+            bbox_to_anchor=(0.58, 0.87),
+            borderpad=0.2,
+            handletextpad=0.4,
         )
 
     if y_indicator == "cyp_avg_score":
@@ -2111,6 +2517,19 @@ def _normalise_area_name(name):
     if text == "east":
         return "east of england"
     return text
+
+
+def _population_aged_5_19():
+    """Mid-2025 ONS Total aged 5-19, keyed like the FOI authority names."""
+    pop = pd.read_excel("data_final/population_data.xlsx", sheet_name="Data", header=None)
+    block = pop.iloc[7:637]
+    ages = block.loc[block[0].astype(str).str.startswith("lacu2023"), [0, 2, 3, 4]].copy()
+    for column in (2, 3, 4):
+        ages[column] = pd.to_numeric(ages[column], errors="coerce")
+    ages["k"] = ages[0].astype(str).str.split(":").str[-1].map(
+        lambda name: _normalise_area_name(name).replace(".", "")
+    )
+    return ages.drop_duplicates("k").set_index("k")[[2, 3, 4]].sum(axis=1)
 
 
 def _load_england_boundaries(layer_key):
@@ -3177,20 +3596,20 @@ def _foi_la_expenditure(data, questions, scopes):
 
 
 _FOI_GROSS_INDICATORS = {
-    "V9": (("Q1",), {"in", "out"}, "Total gross expenditure for Q1"),
-    "V10": (("Q2",), {"in", "out"}, "Total gross expenditure for Q2"),
-    "V11": (("Q1", "Q2"), {"in", "out"}, "Total gross expenditure for Q1 and Q2"),
-    "V12": (("Q1",), {"in"}, "Total gross expenditure in scope for Q1"),
-    "V13": (("Q2",), {"in"}, "Total gross expenditure in scope for Q2"),
-    "V14": (("Q1", "Q2"), {"in"}, "Total gross expenditure in scope for Q1 and Q2"),
-    "V15": (("Q1",), {"out"}, "Total gross expenditure out of scope for Q1"),
-    "V16": (("Q2",), {"out"}, "Total gross expenditure out of scope for Q2"),
-    "V17": (("Q1", "Q2"), {"out"}, "Total gross expenditure out of scope for Q1 and Q2"),
+    "V10": (("Q1",), {"in", "out"}, "Total gross expenditure for Q1"),
+    "V11": (("Q2",), {"in", "out"}, "Total gross expenditure for Q2"),
+    "V12": (("Q1", "Q2"), {"in", "out"}, "Total gross expenditure for Q1 and Q2"),
+    "V13": (("Q1",), {"in"}, "Total gross expenditure in scope for Q1"),
+    "V14": (("Q2",), {"in"}, "Total gross expenditure in scope for Q2"),
+    "V15": (("Q1", "Q2"), {"in"}, "Total gross expenditure in scope for Q1 and Q2"),
+    "V16": (("Q1",), {"out"}, "Total gross expenditure out of scope for Q1"),
+    "V17": (("Q2",), {"out"}, "Total gross expenditure out of scope for Q2"),
+    "V18": (("Q1", "Q2"), {"out"}, "Total gross expenditure out of scope for Q1 and Q2"),
 }
 
 
 def _foi_gross_by_la(data, indicator):
-    """Local-authority totals for one gross-expenditure indicator, V9-V17."""
+    """Local-authority totals for one gross-expenditure indicator, V10-V18."""
     if indicator not in _FOI_GROSS_INDICATORS:
         raise ValueError("indicator must be one of: " + ", ".join(_FOI_GROSS_INDICATORS) + ".")
     questions, scopes, label = _FOI_GROSS_INDICATORS[indicator]
@@ -3244,52 +3663,90 @@ def sample_FOI_descriptives(
         raise ValueError("When table_mode is OFF, choose an indicator.")
 
     count_labels = {
-        "V1": "Number of unique LAs in the sample",
-        "V2": "Number of LAs that answered Q1 with a total expenditure figure, including zero",
-        "V3": "Number of LAs that answered Q2 with a total expenditure figure, including zero",
-        "V4": "Number of LAs that answered both Q1 and Q2 with total expenditure figures, including zero",
-        "V5": "Number of LAs that answered N/A for Q1",
-        "V6": "Number of LAs that answered N/A for Q2",
-        "V7": "Number of LAs that answered N/A for both Q1 and Q2",
+        "V1_num": "Number of unique LAs in the sample",
+        "V2_num": "Number of LAs for which the Q1 figure used is from FOI responses",
+        "V3_num": "Number of LAs for which the Q1 figure used is from the DfE outturn collection publication",
+        "V4_num": "Number of LAs for which the Q2 figure used is from FOI responses",
+        "V5_num": "Number of LAs for which the Q2 figure used is from the annual HAF report",
+        "V6_num": "Number of LAs for which the Q2 figure used is the total for the HAF grant",
+        "V7_num": "Number of LAs that reported an aggregated single figure for Q1",
         "V8": "Number of LAs that answered zero expenditure (whole nil return) for Q1",
+        "V9_num": "Number of LAs that reported an aggregated single figure for Q2",
+        "V00Q1G_num": "Number of LAs with granularity for Q1",
+        "V00Q1G1_num": "Number of LAs with no granularity for Q1",
+        "V00Q2G_num": "Number of LAs with granularity for Q2",
+        "V00Q2G1_num": "Number of LAs with no granularity for Q2",
     }
     prevalence_labels = {
-        "V1": "Prevalence of unique LAs in the sample",
-        "V2": "Prevalence of unique LAs answering Q1 with a total expenditure figure, including zero",
-        "V3": "Prevalence of unique LAs that answered Q2 with a total expenditure figure, including zero",
-        "V4": "Prevalence of unique LAs that answered both Q1 and Q2 with total expenditure figures, including zero",
-        "V5": "Prevalence of unique LAs that answered N/A for Q1",
-        "V6": "Prevalence of unique LAs that answered N/A for Q2",
-        "V7": "Prevalence of unique LAs that answered N/A for both Q1 and Q2",
+        "V1_prev": "Prevalence of unique LAs in the sample",
+        "V2_prev": "Prevalence of LAs for which the Q1 figure used is from FOI responses",
+        "V3_prev": "Prevalence of LAs for which the Q1 figure used is from the DfE outturn collection publication",
+        "V4_prev": "Prevalence of LAs for which the Q2 figure used is from FOI responses",
+        "V5_prev": "Prevalence of LAs for which the Q2 figure used is from the annual HAF report",
+        "V6_prev": "Prevalence of LAs for which the Q2 figure used is the total for the HAF grant",
+        "V7_prev": "Prevalence of LAs that reported an aggregated single figure for Q1",
         "V8": "Prevalence of unique LAs that answered zero expenditure (whole nil return) for Q1",
+        "V9_prev": "Prevalence of LAs that reported an aggregated single figure for Q2",
+        "V00Q1G_prev": "Percentage of LAs with granularity for Q1",
+        "V00Q1G1_prev": "Percentage of LAs with no granularity for Q1",
+        "V00Q2G_prev": "Percentage of LAs with granularity for Q2",
+        "V00Q2G1_prev": "Percentage of LAs with no granularity for Q2",
     }
     gross_labels = {
-        "V9": "Total gross expenditure for Q1",
-        "V10": "Total gross expenditure for Q2",
-        "V11": "Total gross expenditure for Q1 and Q2",
-        "V12": "Total gross expenditure in scope for Q1",
-        "V13": "Total gross expenditure in scope for Q2",
-        "V14": "Total gross expenditure in scope for Q1 and Q2",
-        "V15": "Total gross expenditure out of scope for Q1",
-        "V16": "Total gross expenditure out of scope for Q2",
-        "V17": "Total gross expenditure out of scope for Q1 and Q2",
+        "V10": "Total gross expenditure for Q1",
+        "V11": "Total gross expenditure for Q2",
+        "V12": "Total gross expenditure for Q1 and Q2",
+        "V13": "Total gross expenditure in scope for Q1",
+        "V14": "Total gross expenditure in scope for Q2",
+        "V15": "Total gross expenditure in scope for Q1 and Q2",
+        "V16": "Total gross expenditure out of scope for Q1",
+        "V17": "Total gross expenditure out of scope for Q2",
+        "V18": "Total gross expenditure out of scope for Q1 and Q2",
     }
     pct_labels = {
-        "V18": "Percentage of total Q1 gross expenditure that is in scope",
-        "V19": "Percentage of total Q2 gross expenditure that is in scope",
-        "V20": "Percentage of total gross expenditure that is in scope",
-        "V21": "Percentage of total Q1 gross expenditure that is out of scope",
-        "V22": "Percentage of total Q2 gross expenditure that is out of scope",
-        "V23": "Percentage of total gross expenditure that is out of scope",
+        "V19": "Percentage of total Q1 gross expenditure that is in scope",
+        "V20": "Percentage of total Q2 gross expenditure that is in scope",
+        "V21": "Percentage of total gross expenditure that is in scope",
+        "V22": "Percentage of total Q1 gross expenditure that is out of scope",
+        "V23": "Percentage of total Q2 gross expenditure that is out of scope",
+        "V24": "Percentage of total gross expenditure that is out of scope",
     }
-    la_codes = list(count_labels)
+    number_rows = (
+        ("count", "V1_num"),
+        ("prevalence", "V1_prev"),
+        ("count", "V2_num"),
+        ("prevalence", "V2_prev"),
+        ("count", "V3_num"),
+        ("prevalence", "V3_prev"),
+        ("count", "V4_num"),
+        ("prevalence", "V4_prev"),
+        ("count", "V5_num"),
+        ("prevalence", "V5_prev"),
+        ("count", "V6_num"),
+        ("prevalence", "V6_prev"),
+        ("count", "V7_num"),
+        ("prevalence", "V7_prev"),
+        ("count", "V8"),
+        ("prevalence", "V8"),
+        ("count", "V9_num"),
+        ("prevalence", "V9_prev"),
+        ("count", "V00Q1G_num"),
+        ("prevalence", "V00Q1G_prev"),
+        ("count", "V00Q1G1_num"),
+        ("prevalence", "V00Q1G1_prev"),
+        ("count", "V00Q2G_num"),
+        ("prevalence", "V00Q2G_prev"),
+        ("count", "V00Q2G1_num"),
+        ("prevalence", "V00Q2G1_prev"),
+    )
     gross_codes = list(gross_labels)
     pct_codes = list(pct_labels)
 
     if indicator_family == "NUMBER_LAS":
-        if table_mode == "OFF" and indicator not in count_labels:
-            raise ValueError("indicator must be one of: " + ", ".join(la_codes) + ".")
-        chosen_codes = la_codes if table_mode == "ON" else [indicator]
+        number_codes = [code for _, code in number_rows]
+        if table_mode == "OFF" and indicator not in number_codes:
+            raise ValueError("indicator must be one of: " + ", ".join(number_codes) + ".")
+        chosen_codes = number_codes if table_mode == "ON" else [indicator]
         kinds = {"count", "prevalence"} if measure == "mixed" else {measure}
     elif measure == "gross_exp":
         if table_mode == "OFF" and indicator not in gross_labels:
@@ -3317,23 +3774,13 @@ def sample_FOI_descriptives(
             ):
                 raise ValueError(
                     "When type is mixed and table_mode is OFF, indicator must be a pair "
-                    "of one code from V9-V17 and one code from V18-V23."
+                    "of one code from V10-V18 and one code from V19-V24."
                 )
             chosen_codes = list(pair)
 
-    numeric = pd.to_numeric(
-        data["value"].astype(str).str.strip().replace({"": pd.NA}),
-        errors="coerce",
-    )
-    question_totals = (
-        data.assign(_value=numeric)
-        .groupby(["LA", "question"], as_index=False)["_value"]
-        .sum(min_count=1)
-    )
-
-    def figure_las(question):
-        rows = question_totals[
-            question_totals["question"].eq(question) & question_totals["_value"].notna()
+    def source_las(question, source):
+        rows = data[
+            data["question"].eq(question) & data["source_figure"].eq(source)
         ]
         return set(rows["LA"])
 
@@ -3341,39 +3788,79 @@ def sample_FOI_descriptives(
         rows = data[data["question"].eq(question) & data["code"].eq(code)]
         return set(rows["LA"])
 
-    q1 = figure_las("Q1")
-    q2 = figure_las("Q2")
-    na_q1 = coded_las("Q1", "N/A FIGURE")
-    na_q2 = coded_las("Q2", "N/A FIGURE")
+    def single_figure_las(question, sources):
+        rows = data[
+            data["question"].eq(question)
+            & data["unit"].astype(str).str.strip().eq("expenditure")
+            & data["source_figure"].isin(sources)
+        ].copy()
+        values = pd.to_numeric(
+            rows["value"].astype(str).str.strip().replace({"": pd.NA}),
+            errors="coerce",
+        )
+        n_lines = rows.loc[values.notna()].groupby("LA").size()
+        return set(n_lines[n_lines.eq(1)].index)
+
+    q1_single = len(single_figure_las("Q1", {"FOI_response", "DfE_outturn_figure"}))
+    q2_single = len(single_figure_las("Q2", {"FOI_response", "HAF_annual_report", "DfE_grant_value"}))
+
+    def granularity_count(column, flag):
+        if column not in data.columns:
+            raise ValueError(f"Missing required column: {column}")
+        filled = data.loc[data[column].astype(str).str.strip().ne(""), ["LA", column]].copy()
+        filled[column] = pd.to_numeric(filled[column], errors="coerce")
+        return int(filled.loc[filled[column].eq(flag), "LA"].nunique())
+
+    q1_granular = granularity_count("Q1_granularity", 1)
+    q1_not = granularity_count("Q1_granularity", 0)
+    q2_granular = granularity_count("Q2_granularity", 1)
+    q2_not = granularity_count("Q2_granularity", 0)
     counts = {
-        "V1": data["LA"].nunique(),
-        "V2": len(q1),
-        "V3": len(q2),
-        "V4": len(q1 & q2),
-        "V5": len(na_q1),
-        "V6": len(na_q2),
-        "V7": len(na_q1 & na_q2),
+        "V1_num": data["LA"].nunique(),
+        "V1_prev": data["LA"].nunique(),
+        "V2_num": len(source_las("Q1", "FOI_response")),
+        "V2_prev": len(source_las("Q1", "FOI_response")),
+        "V3_num": len(source_las("Q1", "DfE_outturn_figure")),
+        "V3_prev": len(source_las("Q1", "DfE_outturn_figure")),
+        "V4_num": len(source_las("Q2", "FOI_response")),
+        "V4_prev": len(source_las("Q2", "FOI_response")),
+        "V5_num": len(source_las("Q2", "HAF_annual_report")),
+        "V5_prev": len(source_las("Q2", "HAF_annual_report")),
+        "V6_num": len(source_las("Q2", "DfE_grant_value")),
+        "V6_prev": len(source_las("Q2", "DfE_grant_value")),
+        "V7_num": q1_single,
+        "V7_prev": q1_single,
         "V8": len(coded_las("Q1", "ZERO EXPENDITURE (WHOLE NIL RETURN)")),
+        "V9_num": q2_single,
+        "V9_prev": q2_single,
+        "V00Q1G_num": q1_granular,
+        "V00Q1G_prev": q1_granular,
+        "V00Q1G1_num": q1_not,
+        "V00Q1G1_prev": q1_not,
+        "V00Q2G_num": q2_granular,
+        "V00Q2G_prev": q2_granular,
+        "V00Q2G1_num": q2_not,
+        "V00Q2G1_prev": q2_not,
     }
     either = {"in", "out"}
     gross = {
-        "V9": _foi_expenditure_total(data, ("Q1",), either),
-        "V10": _foi_expenditure_total(data, ("Q2",), either),
-        "V11": _foi_expenditure_total(data, ("Q1", "Q2"), either),
-        "V12": _foi_expenditure_total(data, ("Q1",), {"in"}),
-        "V13": _foi_expenditure_total(data, ("Q2",), {"in"}),
-        "V14": _foi_expenditure_total(data, ("Q1", "Q2"), {"in"}),
-        "V15": _foi_expenditure_total(data, ("Q1",), {"out"}),
-        "V16": _foi_expenditure_total(data, ("Q2",), {"out"}),
-        "V17": _foi_expenditure_total(data, ("Q1", "Q2"), {"out"}),
+        "V10": _foi_expenditure_total(data, ("Q1",), either),
+        "V11": _foi_expenditure_total(data, ("Q2",), either),
+        "V12": _foi_expenditure_total(data, ("Q1", "Q2"), either),
+        "V13": _foi_expenditure_total(data, ("Q1",), {"in"}),
+        "V14": _foi_expenditure_total(data, ("Q2",), {"in"}),
+        "V15": _foi_expenditure_total(data, ("Q1", "Q2"), {"in"}),
+        "V16": _foi_expenditure_total(data, ("Q1",), {"out"}),
+        "V17": _foi_expenditure_total(data, ("Q2",), {"out"}),
+        "V18": _foi_expenditure_total(data, ("Q1", "Q2"), {"out"}),
     }
     shares = {
-        "V18": _foi_share(gross["V12"], gross["V9"]),
         "V19": _foi_share(gross["V13"], gross["V10"]),
         "V20": _foi_share(gross["V14"], gross["V11"]),
-        "V21": _foi_share(gross["V15"], gross["V9"]),
+        "V21": _foi_share(gross["V15"], gross["V12"]),
         "V22": _foi_share(gross["V16"], gross["V10"]),
         "V23": _foi_share(gross["V17"], gross["V11"]),
+        "V24": _foi_share(gross["V18"], gross["V12"]),
     }
 
     def shown(value, kind):
@@ -3386,10 +3873,12 @@ def sample_FOI_descriptives(
         return int(value)
 
     catalogue = []
-    for code in la_codes:
-        catalogue.append(("count", code, count_labels[code], counts[code]))
-        share = pd.NA if counts["V1"] == 0 else 100 * counts[code] / counts["V1"]
-        catalogue.append(("prevalence", code, prevalence_labels[code], share))
+    for kind, code in number_rows:
+        labels = count_labels if kind == "count" else prevalence_labels
+        value = counts[code]
+        if kind == "prevalence":
+            value = pd.NA if counts["V1_num"] == 0 else 100 * counts[code] / counts["V1_num"]
+        catalogue.append((kind, code, labels[code], value))
     for code in gross_codes:
         catalogue.append(("gross_exp", code, gross_labels[code], gross[code]))
     for code in pct_codes:
@@ -3543,23 +4032,29 @@ def _plot_foi_donut(ax, share, detail, heading, other_label=None, bold_prefix=No
 
 
 def _code_counts(data, scope, question):
-    """Frequency of each code for one question and scope.
+    """Local authorities using each code for one question and scope.
 
     A cell that lists several codes, separated by a semicolon, counts
-    once for each of them. NEET support is counted with Careers support.
-    A "not coded" label is left out.
+    once for each of them. The same code is counted once for a local
+    authority. NEET support is counted with Careers support. A "not
+    coded" label is left out.
     """
-    rows = data[
+    rows = data.loc[
         data["question"].astype(str).str.strip().eq(question)
-        & data["scope"].astype(str).str.strip().str.lower().eq(scope)
-    ]
-    codes = rows["code"].astype(str).str.strip()
-    codes = codes[codes.ne("")].str.split(";").explode().str.strip()
-    codes = codes[codes.ne("") & ~codes.str.lower().str.startswith("not coded")]
-    codes = codes.replace({"NEET support": "Careers support"})
-    if codes.empty:
+        & data["scope"].astype(str).str.strip().str.lower().eq(scope),
+        ["LA", "code"],
+    ].copy()
+    rows["code"] = rows["code"].astype(str).str.strip()
+    rows = rows[rows["code"].ne("")]
+    rows["code"] = rows["code"].str.split(";")
+    rows = rows.explode("code")
+    rows["code"] = rows["code"].astype(str).str.strip()
+    rows = rows[rows["code"].ne("") & ~rows["code"].str.lower().str.startswith("not coded")]
+    rows["code"] = rows["code"].replace({"NEET support": "Careers support"})
+    rows = rows.drop_duplicates(["LA", "code"])
+    if rows.empty:
         raise ValueError(f"No coded rows for {question} with scope {scope}.")
-    return codes.value_counts()
+    return rows["code"].value_counts()
 
 
 def plot_codes(
@@ -3573,7 +4068,7 @@ def plot_codes(
     transparent="F",
     rank_style="T",
 ):
-    """Horizontal bars of FOI code frequency.
+    """Horizontal bars of local authorities using each FOI code.
 
     scope is "in" or "out". question is "Q1", "Q2", or "both". "both"
     draws Q1 and Q2 side by side. ascending=False puts the highest
@@ -3592,12 +4087,17 @@ def plot_codes(
         raise ValueError("transparent must be 'T' or 'F'.")
     if rank_style not in {"T", "F"}:
         raise ValueError("rank_style must be 'T' or 'F'.")
-    missing = {"code", "scope", "question"} - set(data.columns)
+    missing = {"LA", "code", "scope", "question"} - set(data.columns)
     if missing:
         raise ValueError(f"Missing required columns: {', '.join(sorted(missing))}")
 
     questions = ["Q1", "Q2"] if question == "both" else [question]
     counts = {q: _code_counts(data, scope, q) for q in questions}
+    place = "in scope" if scope == "in" else "out of scope"
+    panel_titles = {
+        "Q1": f"Universal Services for CYP {place}",
+        "Q2": f"HAF programme {place}",
+    }
     shades = {
         "Q1": ("#FF4D5E", _lighter_shade("#FF4D5E")),
         "Q2": (_darker_shade("#B7D6EA"), "#B7D6EA"),
@@ -3606,7 +4106,8 @@ def plot_codes(
         ["Roboto Slab", "serif"] if brand_font == "ON" else ["Arial", "sans-serif"]
     )
     ink = "#222222"
-    height = max(4.6, max(len(series) for series in counts.values()) * 0.42)
+    # A wrapped code name is two lines, so each bar needs more than the old slot.
+    height = 1.8 + max(len(series) for series in counts.values()) * 0.58
     if question == "both":
         fig, axes = plt.subplots(1, 2, figsize=(16, height))
     else:
@@ -3615,7 +4116,7 @@ def plot_codes(
     fig.patch.set_facecolor("#ffffff")
     for ax, q in zip(axes, questions):
         _draw_code_bars(ax, counts[q], shades[q], ascending, rank_style, ink)
-        ax.set_title(q if question == "both" else (title or _code_chart_title(scope, q)), color=ink, fontsize=14, fontweight="bold", pad=12)
+        ax.set_title(panel_titles[q] if question == "both" else (title or panel_titles[q]), color=ink, fontsize=14, fontweight="bold", pad=12)
     if question == "both":
         fig.suptitle(title or _code_chart_title(scope, "Q1 and Q2"), color=ink, fontsize=16, fontweight="bold")
         fig.tight_layout(rect=(0, 0, 1, 0.94))
@@ -3644,29 +4145,132 @@ def _draw_code_bars(ax, counts, shades, ascending, rank_style, ink):
         for name in ordered.index
     ]
     ax.set_facecolor("#ffffff")
-    ax.barh(
-        [_format_region_axis_label(name, 36) for name in ordered.index],
-        ordered.to_numpy(),
-        color=colors,
-        height=0.68,
-    )
-    ax.set_xlabel("Frequency", color=ink, fontsize=11)
+    values = ordered.to_numpy()
+    labels = [_format_region_axis_label(name, 36) for name in ordered.index]
+    ax.barh(labels, values, color=colors, height=0.68)
+    for position, value in enumerate(values):
+        ax.text(value, position, f"  {int(value)}", va="center", ha="left", color=ink, fontsize=9)
+    ax.set_xlabel("Local authorities", color=ink, fontsize=11)
     ax.tick_params(axis="both", colors=ink, labelsize=9)
     ax.grid(False)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.spines["left"].set_color("#000000")
     ax.spines["bottom"].set_color("#000000")
-    ax.set_xlim(0, float(ordered.max()) * 1.12)
+    ax.set_xlim(0, float(values.max()) * 1.22)
     ax.set_axisbelow(True)
 
 
-def plotting_FOI_donut(data, canva=None, indicator=None, title=None, save_path=None):
-    """Donut of one prevalence or expenditure percentage, or a three-donut canvas.
+def _plot_source_donut(ax, parts, heading):
+    """Donut whose slices are the sources of one question. parts are (label, count, colour, text colour)."""
+    ink = "#222222"
+    total = sum(count for _, count, _, _ in parts)
+    wedges, _ = ax.pie(
+        [count for _, count, _, _ in parts] or [1],
+        colors=[colour for _, _, colour, _ in parts],
+        startangle=90,
+        counterclock=False,
+        wedgeprops={"width": 0.42, "edgecolor": "white", "linewidth": 2},
+    )
+    ax.set_aspect("equal")
+    for wedge, (label, count, _, text_colour) in zip(wedges, parts):
+        share = 0 if total == 0 else 100 * count / total
+        mid = np.deg2rad((wedge.theta1 + wedge.theta2) / 2)
+        # A half-slice centred on the horizontal is too narrow for the percentage.
+        inside = share >= 7 and (share < 12 or abs(np.sin(mid)) >= 0.35)
+        if inside:
+            ax.text(
+                0.79 * np.cos(mid), 0.79 * np.sin(mid),
+                f"{share:.1f}%", ha="center", va="center",
+                fontsize=15, fontweight="bold", color=text_colour,
+            )
+        x, y = 1.55 * np.cos(mid), 1.55 * np.sin(mid)
+        ax.plot(
+            [1.02 * np.cos(mid), 1.32 * np.cos(mid)],
+            [1.02 * np.sin(mid), 1.32 * np.sin(mid)],
+            color=ink, linewidth=0.6, solid_capstyle="butt", clip_on=False,
+        )
+        ha = "right" if x < -0.15 else "left" if x > 0.15 else "center"
+        caption = label if inside else f"{share:.1f}%\n{label}"
+        ax.text(x, y, f"{caption}\n{count} LAs", ha=ha, va="center", fontsize=13, color=ink, clip_on=False)
+    ax.set_title(heading, color=ink, fontsize=16, fontweight="bold", pad=14)
+    ax.set_xlim(-2.35, 2.35)
+    ax.set_ylim(-1.85, 1.75)
+    ax.set_axis_off()
 
-    canva "response_behaviour" draws V2, V3, and V4. canva "in_scope" draws
-    V18, V19, and V20. canva None draws the chosen prevalence (V1-V8) or
-    expenditure percentage (V18-V23).
+
+def _money_millions(amount):
+    """Expenditure rounded to one decimal million."""
+    return f"£{amount / 1_000_000:.1f}M"
+
+
+def _plot_scope_donut(ax, in_amount, total, heading, in_colour="#d93649", out_colour="#f6b8c0", in_text="#ffffff"):
+    """In-scope and out-of-scope shares, with the total in the hole."""
+    ink = "#222222"
+    red, pink = in_colour, out_colour
+    in_amount = 0 if pd.isna(in_amount) else float(in_amount)
+    total = 0 if pd.isna(total) else float(total)
+    out_amount = max(total - in_amount, 0)
+    share = 0 if total == 0 else 100 * in_amount / total
+    if share <= 0:
+        sizes, colours = [1], [pink]
+        slices = [(100, out_amount, "out of scope", ink)]
+    elif share >= 100:
+        sizes, colours = [1], [red]
+        slices = [(100, in_amount, "in scope", in_text)]
+    else:
+        sizes, colours = [share, 100 - share], [red, pink]
+        slices = [
+            (share, in_amount, "in scope", in_text),
+            (100 - share, out_amount, "out of scope", ink),
+        ]
+    wedges, _ = ax.pie(
+        sizes,
+        colors=colours,
+        startangle=90,
+        counterclock=False,
+        wedgeprops={"width": 0.42, "edgecolor": "white", "linewidth": 2},
+    )
+    ax.set_aspect("equal")
+    ax.text(0, 0, _money_millions(total), ha="center", va="center", fontsize=16, fontweight="bold", color=ink)
+    for wedge, (pct, amount, name, on_slice) in zip(wedges, slices):
+        mid = np.deg2rad((wedge.theta1 + wedge.theta2) / 2)
+        cos, sin = np.cos(mid), np.sin(mid)
+        if pct >= 10:
+            ax.text(
+                0.79 * cos, 0.79 * sin, f"{pct:.1f}%",
+                ha="center", va="center", fontsize=13, fontweight="bold", color=on_slice,
+            )
+        else:
+            shift = np.deg2rad(22 if sin >= 0 else -22)
+            ax.text(
+                1.22 * np.cos(mid + shift), 1.22 * np.sin(mid + shift), f"{pct:.1f}%",
+                ha="center", va="center", fontsize=12, fontweight="bold", color=ink, clip_on=False,
+            )
+        ax.plot(
+            [1.02 * cos, 1.2 * cos],
+            [1.02 * sin, 1.2 * sin],
+            color=ink, linewidth=0.6, solid_capstyle="butt", clip_on=False,
+        )
+        x, y = 1.36 * cos, 1.36 * sin
+        ha = "right" if x < -0.15 else "left" if x > 0.15 else "center"
+        ax.text(x, y, f"{name}\n{_money_millions(amount)}", ha=ha, va="center", fontsize=12, color=ink, clip_on=False)
+    ax.set_title(heading, color=ink, fontsize=15, fontweight="bold", pad=4)
+    ax.set_xlim(-1.85, 1.85)
+    ax.set_ylim(-1.55, 1.6)
+    ax.set_axis_off()
+
+
+def plotting_FOI_donut(data, canva=None, indicator=None, title=None, save_path=None):
+    """Donut of one prevalence or expenditure percentage, or a canvas of donuts.
+
+    canva "response_behaviour" draws Q1 as V2_prev and V3_prev, and Q2 as
+    V4_prev, V5_prev and V6_prev. canva "in_scope" draws V19, V20, and V21.
+    canva "Q1" draws V00Q1G_prev and V00Q1G1_prev on one donut, and beside
+    it the source of the figure for the authorities with no Q1 breakdown.
+    canva "Q2" does the same for Q2. canva "granularity_both" draws the
+    Q1 and Q2 breakdown donuts side by side. canva None draws the chosen
+    prevalence (V1-V8) or expenditure percentage (V19-V24).
     """
     prevalence_headings = {
         "V1": "Prevalence of unique LAs in the sample",
@@ -3678,76 +4282,139 @@ def plotting_FOI_donut(data, canva=None, indicator=None, title=None, save_path=N
         "V7": "Answered N/A for both Q1 and Q2",
         "V8": "Answered zero expenditure (whole nil return) for Q1",
     }
-    if canva not in {None, "response_behaviour", "in_scope"}:
-        raise ValueError("canva must be response_behaviour, in_scope, or None.")
+    if canva not in {None, "response_behaviour", "in_scope", "Q1", "Q2", "granularity_both"}:
+        raise ValueError(
+            "canva must be response_behaviour, in_scope, Q1, Q2, granularity_both, or None."
+        )
 
     plt.rcParams["font.family"] = ["Roboto Slab", "serif"]
 
-    def three_donuts(panels, canvas_title, other_label, heading_y=1.22):
-        fig = plt.figure(figsize=(14.6, 8.0))
+    if canva == "response_behaviour":
+        def source_count(question, source):
+            rows = data[data["question"].eq(question) & data["source_figure"].eq(source)]
+            return int(rows["LA"].nunique())
+
+        fig, axes = plt.subplots(1, 2, figsize=(13.6, 6.6))
         fig.patch.set_facecolor("#ffffff")
-        fig.subplots_adjust(top=0.84, bottom=0.02)
-        grid = fig.add_gridspec(2, 4, hspace=0.22, wspace=0.08)
-        axes = (
-            fig.add_subplot(grid[0, 0:2]),
-            fig.add_subplot(grid[0, 2:4]),
-            fig.add_subplot(grid[1, 1:3]),
+        _plot_source_donut(
+            axes[0],
+            (
+                ("FOI responses", source_count("Q1", "FOI_response"), "#d93649", "#ffffff"),
+                ("DfE outturn", source_count("Q1", "DfE_outturn_figure"), "#f6b8c0", "#222222"),
+            ),
+            "Universal Services for CYP",
         )
-        pending = []
-        for ax, (share, detail, heading, bold_prefix) in zip(axes, panels):
-            _plot_foi_donut(
-                ax, share, detail, heading,
-                other_label=other_label, bold_prefix=bold_prefix, heading_y=heading_y,
-                place_heading=False,
-            )
-            pending.append((ax, heading, bold_prefix))
-        fig.canvas.draw()
-        for ax, heading, bold_prefix in pending:
-            _foi_heading(ax, heading, heading_y, bold_prefix)
+        _plot_source_donut(
+            axes[1],
+            (
+                ("FOI responses", source_count("Q2", "FOI_response"), "#2F6F9F", "#ffffff"),
+                ("Annual HAF report", source_count("Q2", "HAF_annual_report"), "#B7D6EA", "#222222"),
+                ("HAF grant", source_count("Q2", "DfE_grant_value"), "#1F4E79", "#ffffff"),
+            ),
+            "HAF Programme",
+        )
         fig.suptitle(
-            textwrap.fill(title or canvas_title, 90),
-            color="#222222",
-            fontsize=16,
-            fontweight="bold",
-            y=1.0,
+            textwrap.fill(title or "Source of the figure used", 90),
+            color="#222222", fontsize=18, fontweight="bold", y=1.02,
         )
+        fig.tight_layout()
         _save_figure_to_outputs(fig, save_path)
         return None
 
-    if canva == "response_behaviour":
-        counts = _foi_prevalence_counts(data)
-        sample = counts["V1"]
+    if canva in {"Q1", "Q2", "granularity_both"}:
+        def granularity_count(column, flag):
+            if column not in data.columns:
+                raise ValueError(f"Missing required column: {column}")
+            filled = data.loc[data[column].astype(str).str.strip().ne(""), ["LA", column]].copy()
+            filled[column] = pd.to_numeric(filled[column], errors="coerce")
+            return int(filled.loc[filled[column].eq(flag), "LA"].nunique())
 
-        def prevalence(code):
-            if sample == 0:
-                return 0.0
-            return 100 * counts[code] / sample
+        def granularity_parts(column, dark, light):
+            return (
+                ("Has granularity", granularity_count(column, 1), dark, "#ffffff"),
+                ("Has no granularity", granularity_count(column, 0), light, "#222222"),
+            )
 
-        return three_donuts(
-            (
-                (prevalence("V2"), f"{counts['V2']} of {sample} LAs", "Answered Q1: Universal Services for CYP", "Answered Q1"),
-                (prevalence("V3"), f"{counts['V3']} of {sample} LAs", "Answered Q2: HAF Programme", "Answered Q2"),
-                (prevalence("V4"), f"{counts['V4']} of {sample} LAs", "Answered both questions\nwith a figure, including £0", None),
-            ),
-            "Percentage of LAs answering the FOI questions with a figure, including £0",
-            "other, like N/A",
+        panels = []
+        if canva in {"Q1", "granularity_both"}:
+            panels.append((
+                granularity_parts("Q1_granularity", "#d93649", "#f6b8c0"),
+                "Universal Services for CYP",
+            ))
+        if canva == "Q1":
+            sources = data.loc[
+                data["question"].eq("Q1") & data["Q1_granularity"].astype(str).str.strip().eq("0"),
+                ["LA", "source_figure"],
+            ]
+            sources = sources.loc[sources["source_figure"].astype(str).str.strip().ne("")]
+
+            def source_count(name):
+                return int(sources.loc[sources["source_figure"].eq(name), "LA"].nunique())
+
+            panels.append((
+                (
+                    ("FOI response", source_count("FOI_response"), "#d93649", "#ffffff"),
+                    ("DfE outturn collection", source_count("DfE_outturn_figure"), "#f6b8c0", "#222222"),
+                ),
+                "Universal Services for CYP (No Granularity)",
+            ))
+        if canva in {"Q2", "granularity_both"}:
+            panels.append((
+                granularity_parts("Q2_granularity", "#2F6F9F", "#B7D6EA"),
+                "HAF Programme",
+            ))
+        if canva == "Q2":
+            sources = data.loc[
+                data["question"].eq("Q2") & data["Q2_granularity"].astype(str).str.strip().eq("0"),
+                ["LA", "source_figure"],
+            ]
+            sources = sources.loc[sources["source_figure"].astype(str).str.strip().ne("")]
+
+            def source_count(name):
+                return int(sources.loc[sources["source_figure"].eq(name), "LA"].nunique())
+
+            panels.append((
+                (
+                    ("FOI response", source_count("FOI_response"), "#2F6F9F", "#ffffff"),
+                    ("HAF annual report", source_count("HAF_annual_report"), "#B7D6EA", "#222222"),
+                    ("DfE HAF grant", source_count("DfE_grant_value"), "#1F4E79", "#ffffff"),
+                ),
+                "HAF Programme (No Granularity)",
+            ))
+        fig, axes = plt.subplots(1, len(panels), figsize=(7.4 * len(panels), 6.6))
+        fig.patch.set_facecolor("#ffffff")
+        if len(panels) == 1:
+            axes = [axes]
+        for ax, (parts, heading) in zip(axes, panels):
+            _plot_source_donut(ax, parts, heading)
+        default_title = {
+            "Q1": "Local authorities with a breakdown (Universal Services for CYP)",
+            "Q2": "Local authorities with a breakdown (HAF Programme)",
+            "granularity_both": "Local authorities with a breakdown",
+        }[canva]
+        fig.suptitle(
+            textwrap.fill(title or default_title, 90),
+            color="#222222", fontsize=18, fontweight="bold", y=1.02,
         )
+        fig.tight_layout()
+        _save_figure_to_outputs(fig, save_path)
+        return None
 
     pct_parts = {
-        "V18": (("Q1",), {"in"}, ("Q1",), {"in", "out"}),
-        "V19": (("Q2",), {"in"}, ("Q2",), {"in", "out"}),
-        "V20": (("Q1", "Q2"), {"in"}, ("Q1", "Q2"), {"in", "out"}),
-        "V21": (("Q1",), {"out"}, ("Q1",), {"in", "out"}),
-        "V22": (("Q2",), {"out"}, ("Q2",), {"in", "out"}),
-        "V23": (("Q1", "Q2"), {"out"}, ("Q1", "Q2"), {"in", "out"}),
+        "V19": (("Q1",), {"in"}, ("Q1",), {"in", "out"}),
+        "V20": (("Q2",), {"in"}, ("Q2",), {"in", "out"}),
+        "V21": (("Q1", "Q2"), {"in"}, ("Q1", "Q2"), {"in", "out"}),
+        "V22": (("Q1",), {"out"}, ("Q1",), {"in", "out"}),
+        "V23": (("Q2",), {"out"}, ("Q2",), {"in", "out"}),
+        "V24": (("Q1", "Q2"), {"out"}, ("Q1", "Q2"), {"in", "out"}),
     }
     pct_headings = {
-        "V18": "Percentage of total Q1 gross expenditure that is in scope",
-        "V19": "Percentage of total Q2 gross expenditure that is in scope",
-        "V20": "Percentage of total gross expenditure that is in scope",
-        "V21": "Percentage of total Q1 gross expenditure that is out of scope",
-        "V22": "Percentage of total Q2 gross expenditure that is out of scope",
-        "V23": "Percentage of total gross expenditure that is out of scope",
+        "V19": "Percentage of total Q1 gross expenditure that is in scope",
+        "V20": "Percentage of total Q2 gross expenditure that is in scope",
+        "V21": "Percentage of total gross expenditure that is in scope",
+        "V22": "Percentage of total Q1 gross expenditure that is out of scope",
+        "V23": "Percentage of total Q2 gross expenditure that is out of scope",
+        "V24": "Percentage of total gross expenditure that is out of scope",
     }
 
     def expenditure_panel(code, heading, bold_prefix=None, compact=False):
@@ -3764,16 +4431,26 @@ def plotting_FOI_donut(data, canva=None, indicator=None, title=None, save_path=N
         return (0.0 if pd.isna(share) else float(share), detail, heading, bold_prefix)
 
     if canva == "in_scope":
-        return three_donuts(
-            (
-                expenditure_panel("V18", "Q1: Universal Services for CYP", "Q1", compact=True),
-                expenditure_panel("V19", "Q2: HAF Programme", "Q2", compact=True),
-                expenditure_panel("V20", "Total gross expenditure", compact=True),
-            ),
-            "Percentage of total gross expenditure in scope",
-            "out of scope",
-            heading_y=1.12,
+        gold = "#E8BA00"
+        panels = (
+            ("V19", "Universal Services for CYP", "#d93649", "#f6b8c0", "#ffffff"),
+            ("V20", "HAF Programme", "#2F6F9F", "#B7D6EA", "#ffffff"),
+            ("V21", "Total gross expenditure", gold, _lighter_shade(gold), "#222222"),
         )
+        fig, axes = plt.subplots(1, 3, figsize=(16.4, 6.4))
+        fig.patch.set_facecolor("#ffffff")
+        for ax, (code, heading, in_colour, out_colour, in_text) in zip(axes, panels):
+            part_q, part_s, whole_q, whole_s = pct_parts[code]
+            part = _foi_expenditure_total(data, part_q, part_s)
+            whole = _foi_expenditure_total(data, whole_q, whole_s)
+            _plot_scope_donut(ax, part, whole, heading, in_colour, out_colour, in_text)
+        fig.suptitle(
+            textwrap.fill(title or "Percentage of total gross expenditure in scope", 90),
+            color="#222222", fontsize=16, fontweight="bold", y=0.98,
+        )
+        fig.subplots_adjust(top=0.88, bottom=0.01, left=0.01, right=0.99, wspace=0.0)
+        _save_figure_to_outputs(fig, save_path)
+        return None
 
     if indicator in prevalence_headings:
         counts = _foi_prevalence_counts(data)
@@ -3784,7 +4461,7 @@ def plotting_FOI_donut(data, canva=None, indicator=None, title=None, save_path=N
     elif indicator in pct_parts:
         share, detail, heading, _prefix = expenditure_panel(indicator, title or pct_headings[indicator])
     else:
-        raise ValueError("When canva is None, indicator must be a prevalence V1-V8 or a percentage V18-V23.")
+        raise ValueError("When canva is None, indicator must be a prevalence V1-V8 or a percentage V19-V24.")
 
     fig, ax = plt.subplots(figsize=(6.5, 6))
     fig.patch.set_facecolor("#ffffff")
